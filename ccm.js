@@ -32,4 +32,40 @@ function getActiveProfile() {
   return null;
 }
 
-module.exports = { isCcmAvailable, getActiveProfile };
+let _profileCache = null;
+let _profileCacheTime = 0;
+const PROFILE_CACHE_TTL = 30000;
+
+function listProfiles() {
+  if (!isCcmAvailable()) return [];
+  const now = Date.now();
+  if (_profileCache && (now - _profileCacheTime) < PROFILE_CACHE_TTL) {
+    return _profileCache;
+  }
+  try {
+    const out = execSync('ccm list 2>&1', {
+      encoding: 'utf-8',
+      timeout: 5000,
+    });
+    const profiles = [];
+    for (const line of out.split('\n')) {
+      // ccm list emits rows like:  "  ●  sunae            (sunae · 2분 전 · ✓ 인증됨)"
+      const m = line.match(/^\s*●\s+(\S+)/);
+      if (!m) continue;
+      const name = m[1];
+      const authenticated = /✓|\bauthenticated\b/i.test(line);
+      const configDir = path.join(os.homedir(), `.claude-${name}`);
+      if (fs.existsSync(configDir)) {
+        profiles.push({ name, configDir, authenticated });
+      }
+    }
+    _profileCache = profiles;
+    _profileCacheTime = now;
+    return profiles;
+  } catch (e) {
+    console.log(`[CCM] listProfiles failed: ${e.message}`);
+    return _profileCache || [];
+  }
+}
+
+module.exports = { isCcmAvailable, getActiveProfile, listProfiles };
