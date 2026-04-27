@@ -68,4 +68,37 @@ function listProfiles() {
   }
 }
 
-module.exports = { isCcmAvailable, getActiveProfile, listProfiles };
+const _pidProfileCache = new Map();
+
+function detectProfileFromPid(pid) {
+  if (!pid) return null;
+  if (_pidProfileCache.has(pid)) return _pidProfileCache.get(pid);
+
+  let result = null;
+  try {
+    // `ps eww` exposes the process environment for owned processes on macOS.
+    const out = execSync(`ps eww -p ${pid} -o command= 2>/dev/null`, {
+      encoding: 'utf-8',
+      timeout: 3000,
+    });
+    const m = out.match(/CLAUDE_CONFIG_DIR=(\S+)/);
+    if (m) {
+      const cfgDir = m[1];
+      const profiles = listProfiles();
+      const found = profiles.find(p => p.configDir === cfgDir);
+      if (found) {
+        result = found.name;
+      } else {
+        const bm = path.basename(cfgDir).match(/^\.claude-(.+)$/);
+        if (bm) result = bm[1];
+      }
+    }
+  } catch {
+    // Process may have died or env not readable; fail closed.
+  }
+
+  _pidProfileCache.set(pid, result);
+  return result;
+}
+
+module.exports = { isCcmAvailable, getActiveProfile, listProfiles, detectProfileFromPid };
