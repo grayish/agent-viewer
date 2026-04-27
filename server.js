@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const https = require('https');
+const ccm = require('./ccm');
 
 const app = express();
 app.use(express.json());
@@ -721,6 +722,22 @@ app.get('/api/recent-projects', (req, res) => {
       .sort((a, b) => b[1] - a[1])
       .map(([p]) => p);
     res.json(sorted);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/ccm/profiles', (req, res) => {
+  try {
+    const profiles = ccm.listProfiles();
+    if (!ccm.isCcmAvailable() || profiles.length === 0) {
+      return res.json({ available: false, active: null, profiles: [] });
+    }
+    res.json({
+      available: true,
+      active: ccm.getActiveProfile(),
+      profiles: profiles.map(p => ({ name: p.name, authenticated: p.authenticated })),
+    });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
