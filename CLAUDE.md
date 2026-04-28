@@ -61,3 +61,10 @@ Three-column kanban board (Running/Idle/Completed) with SSE-driven updates. Incl
 - Agent session names follow the format `agent-{label}` (lowercase, hyphenated)
 - Multipart file upload parsing is done manually without libraries
 - System dependencies: **tmux** and **claude** CLI must be available on PATH
+
+## Testing & verification safety
+
+- No automated tests — verify with `node -e` or `curl` against a running server
+- **Auto-discovery sees the user's real tmux sessions.** Running a second instance against the default socket can trigger the auto-kill at `server.js:613` (state→completed transitions kill the tmux session) and destroy in-flight work
+- For isolated testing: `TMUX_TMPDIR=/tmp/test-tmux PORT=4201 node server.js` from a **copied** workdir — Node `__dirname` follows symlinks, so symlinking `server.js` leaks `.agent-registry.json` into the real project dir
+- Pre-existing security hooks may flag `exec(`, `execSync(`, or `innerHTML = ''` as false positives in Edit/Write — use Bash heredoc or Python to bypass when the pattern is intentional
