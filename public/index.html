@@ -221,6 +221,23 @@ header .status-bar .dot {
 .card[data-state="idle"] .card-titlebar { border-bottom-color: var(--amber); }
 .card[data-state="completed"] .card-titlebar { border-bottom-color: var(--dim); }
 
+.card-titlebar .profile-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: bold;
+  color: #000;
+  font-family: inherit;
+}
+.card-titlebar .profile-badge.unknown {
+  background: #444;
+  color: #aaa;
+}
+.card.no-profile {
+  border-left: 4px dotted #444 !important;
+}
+
 .card-titlebar .state-badge {
   font-size: 10px;
   padding: 2px 6px;
@@ -1448,6 +1465,16 @@ function renderProfileSelector() {
   }
 }
 
+const PROFILE_COLORS = ['#4a9eff', '#52c41a', '#fa8c16', '#eb2f96',
+                        '#722ed1', '#13c2c2', '#fadb14', '#f5222d'];
+
+function profileColor(name) {
+  if (!name) return '#666';
+  let h = 5381;
+  for (const c of name) h = ((h << 5) + h) + c.charCodeAt(0);
+  return PROFILE_COLORS[Math.abs(h) % PROFILE_COLORS.length];
+}
+
 // ─── SSE CONNECTION ────────────────────────────────────────────────────
 let eventSource = null;
 
@@ -1678,8 +1705,15 @@ function renderCard(agent) {
     ? '<div class="drop-hint">DROP FILE HERE</div>'
     : '';
 
+  const borderColor = profileColor(agent.profile);
+  const noProfileClass = agent.profile ? '' : ' no-profile';
+  const profileBadge = agent.profile
+    ? `<span class="profile-badge" style="background:${borderColor}">${escapeHtml(agent.profile)}</span>`
+    : `<span class="profile-badge unknown">?</span>`;
+
   return `
-    <div class="card" data-state="${agent.state}" data-name="${agent.name}"
+    <div class="card${noProfileClass}" data-state="${agent.state}" data-name="${agent.name}"
+         style="border-left: 4px solid ${borderColor}"
          draggable="true"
          ondragstart="onDragStart(event, '${agent.name}')"
          ondragend="onDragEnd(event)"
@@ -1687,6 +1721,7 @@ function renderCard(agent) {
       <div class="card-titlebar">
         <span>${escapeHtml(agent.label)}</span>
         <span style="display:flex;gap:6px;align-items:center">
+          ${profileBadge}
           ${promptType ? `<span class="prompt-badge" onclick="openOutputViewer('${agent.name}')" title="Click to view & respond">${promptTypeLabel(promptType)}</span>` : ''}
           <span class="state-badge">${agent.state.toUpperCase()}</span>
         </span>
