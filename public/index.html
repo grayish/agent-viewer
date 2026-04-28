@@ -1357,6 +1357,13 @@ header .status-bar .dot {
         </div>
         <div class="folder-picker" id="folderPicker"></div>
       </div>
+      <div class="form-field" id="profileSelectorWrap" style="display: none;">
+        <label>PROFILE</label>
+        <div class="input-row">
+          <span class="input-prefix">&gt;_</span>
+          <select id="spawnProfile" style="flex: 1; padding: 8px; background: var(--bg, #111); color: var(--fg, #eee); border: 1px solid var(--dim, #444); font-family: inherit;"></select>
+        </div>
+      </div>
       <div class="form-field">
         <label>PROMPT</label>
         <div class="input-row" style="align-items:start">
@@ -1406,6 +1413,40 @@ let currentOutputAgent = null;
 let outputPollTimer = null;
 let pendingConfirm = null;
 let draggedAgentName = null;
+let profileState = { available: false, active: null, profiles: [] };
+
+async function loadProfiles() {
+  try {
+    const res = await fetch('/api/ccm/profiles');
+    profileState = await res.json();
+  } catch {
+    profileState = { available: false, active: null, profiles: [] };
+  }
+  renderProfileSelector();
+}
+
+function renderProfileSelector() {
+  const wrap = document.getElementById('profileSelectorWrap');
+  if (!wrap) return;
+  if (!profileState.available || profileState.profiles.length === 0) {
+    wrap.style.display = 'none';
+    return;
+  }
+  wrap.style.display = '';
+  const select = document.getElementById('spawnProfile');
+  select.innerHTML = '';
+  for (const p of profileState.profiles) {
+    const opt = document.createElement('option');
+    opt.value = p.name;
+    opt.textContent = p.authenticated ? p.name : `${p.name} (unauthenticated)`;
+    if (!p.authenticated) opt.disabled = true;
+    select.appendChild(opt);
+  }
+  if (profileState.active) {
+    const match = [...select.options].find(o => o.value === profileState.active && !o.disabled);
+    if (match) select.value = profileState.active;
+  }
+}
 
 // ─── SSE CONNECTION ────────────────────────────────────────────────────
 let eventSource = null;
@@ -1676,7 +1717,11 @@ async function spawnAgent() {
     const res = await fetch('/api/agents', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ projectPath, prompt }),
+      body: JSON.stringify({
+        projectPath,
+        prompt,
+        profile: document.getElementById('spawnProfile')?.value || null,
+      }),
     });
     const data = await res.json();
     if (data.error) {
@@ -2022,6 +2067,7 @@ function openSpawnModal() {
   document.getElementById('spawnProject').value = '';
   document.getElementById('spawnPrompt').value = '';
   document.getElementById('spawnModal').classList.add('active');
+  loadProfiles();
   loadRecentProjects().then(() => {
     document.getElementById('spawnProject').focus();
   });
