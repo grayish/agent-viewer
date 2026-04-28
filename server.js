@@ -789,9 +789,10 @@ app.post('/api/agents/:name/send', (req, res) => {
     if (reg && reg.state === 'completed') {
       const projectPath = reg.projectPath || '.';
       const claudeCmd = 'claude --chrome --dangerously-skip-permissions';
+      const envFlags = buildCcmEnvFlags(reg.profile);
 
       execSync(
-        `tmux new-session -d -s ${name} -c "${projectPath}" '${claudeCmd}'`,
+        `tmux new-session -d ${envFlags} -s ${name} -c "${projectPath}" '${claudeCmd}'`,
         { encoding: 'utf-8', timeout: 10000 }
       );
 
