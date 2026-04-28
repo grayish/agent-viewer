@@ -238,6 +238,23 @@ header .status-bar .dot {
   border-left: 4px dotted #444 !important;
 }
 
+.profile-filter {
+  padding: 8px 16px;
+  background: #1a1a1a;
+  border-bottom: 1px solid #333;
+}
+.profile-filter .chip {
+  display: inline-block;
+  padding: 4px 10px;
+  margin-right: 8px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: bold;
+  cursor: pointer;
+  font-family: inherit;
+  user-select: none;
+}
+
 .card-titlebar .state-badge {
   font-size: 10px;
   padding: 2px 6px;
@@ -1314,6 +1331,7 @@ header .status-bar .dot {
 </div>
 
 <!-- ─── KANBAN BOARD ───────────────────────────────────────────────── -->
+<div id="profileFilter" class="profile-filter" style="display: none;"></div>
 <div class="board">
   <div class="column" data-state="running">
     <div class="column-header">
@@ -1475,6 +1493,56 @@ function profileColor(name) {
   return PROFILE_COLORS[Math.abs(h) % PROFILE_COLORS.length];
 }
 
+let activeProfileFilter = localStorage.getItem('agentViewer.profileFilter') || 'ALL';
+
+function renderProfileFilter() {
+  const bar = document.getElementById('profileFilter');
+  if (!bar) return;
+  if (!profileState.available) {
+    bar.style.display = 'none';
+    return;
+  }
+
+  const seen = new Set(profileState.profiles.map(p => p.name));
+  for (const a of agents) {
+    if (a.profile) seen.add(a.profile);
+  }
+  const profileList = [...seen];
+
+  if (profileList.length === 0) {
+    bar.style.display = 'none';
+    return;
+  }
+
+  bar.style.display = '';
+  bar.innerHTML = '';
+  bar.appendChild(makeFilterChip('ALL', '#888'));
+  for (const name of profileList) {
+    bar.appendChild(makeFilterChip(name, profileColor(name)));
+  }
+}
+
+function makeFilterChip(label, color) {
+  const span = document.createElement('span');
+  span.className = 'chip';
+  span.textContent = label;
+  const active = activeProfileFilter === label;
+  span.style.background = active ? color : 'transparent';
+  span.style.color = active ? '#000' : color;
+  span.style.border = `1px solid ${color}`;
+  span.onclick = () => {
+    activeProfileFilter = label;
+    localStorage.setItem('agentViewer.profileFilter', label);
+    renderBoard();
+  };
+  return span;
+}
+
+function applyProfileFilter(list) {
+  if (activeProfileFilter === 'ALL') return list;
+  return list.filter(a => a.profile === activeProfileFilter);
+}
+
 // ─── SSE CONNECTION ────────────────────────────────────────────────────
 let eventSource = null;
 
@@ -1515,9 +1583,11 @@ async function fetchAgents() {
 
 // ─── RENDERING ─────────────────────────────────────────────────────────
 function renderBoard() {
-  const running = agents.filter(a => a.state === 'running');
-  const idle = agents.filter(a => a.state === 'idle');
-  const completed = agents.filter(a => a.state === 'completed');
+  renderProfileFilter();
+  const visible = applyProfileFilter(agents);
+  const running = visible.filter(a => a.state === 'running');
+  const idle = visible.filter(a => a.state === 'idle');
+  const completed = visible.filter(a => a.state === 'completed');
 
   document.getElementById('runningCount').textContent = `[${running.length}]`;
   document.getElementById('idleCount').textContent = `[${idle.length}]`;
@@ -2520,6 +2590,7 @@ function initMobileLayout() {
 window.addEventListener('resize', initMobileLayout);
 
 // ─── INIT ──────────────────────────────────────────────────────────────
+loadProfiles();
 fetchAgents();
 connectSSE();
 initMobileLayout();
