@@ -308,7 +308,15 @@ async function waitForClaudeReady(sessionName, timeoutMs = 30000) {
   return false;
 }
 
-async function spawnAgent(projectPath, prompt) {
+function buildCcmEnvFlags(profileName) {
+  if (!profileName) return '';
+  const profiles = ccm.listProfiles();
+  const found = profiles.find(p => p.name === profileName);
+  if (!found) return '';
+  return `-e CLAUDE_CONFIG_DIR=${found.configDir} -e CCM_ACTIVE_PROFILE=${profileName}`;
+}
+
+async function spawnAgent(projectPath, prompt, profile) {
   // Expand ~ to home directory
   if (projectPath.startsWith('~')) {
     projectPath = path.join(os.homedir(), projectPath.slice(1));
@@ -333,7 +341,9 @@ async function spawnAgent(projectPath, prompt) {
   }
 
   const claudeCmd = 'claude --chrome --dangerously-skip-permissions';
-  const tmuxCmd = `tmux new-session -d -s ${finalName} -c "${projectPath}" '${claudeCmd}'`;
+  const effectiveProfile = profile || ccm.getActiveProfile();
+  const envFlags = buildCcmEnvFlags(effectiveProfile);
+  const tmuxCmd = `tmux new-session -d ${envFlags} -s ${finalName} -c "${projectPath}" '${claudeCmd}'`;
 
   console.log(`[SPAWN] quickLabel=${quickLabel} name=${finalName}`);
   console.log(`[SPAWN] projectPath=${projectPath}`);
@@ -354,6 +364,7 @@ async function spawnAgent(projectPath, prompt) {
     label: quickLabel,
     projectPath,
     prompt,
+    profile: effectiveProfile,
     createdAt: Date.now(),
     state: 'running',
     initialPromptSent: false,
@@ -753,11 +764,11 @@ app.get('/api/agents', (req, res) => {
 
 app.post('/api/agents', async (req, res) => {
   try {
-    const { projectPath, prompt } = req.body;
+    const { projectPath, prompt, profile } = req.body;
     if (!projectPath || !prompt) {
       return res.status(400).json({ error: 'projectPath and prompt are required' });
     }
-    const name = await spawnAgent(projectPath, prompt);
+    const name = await spawnAgent(projectPath, prompt, profile);
     res.json({ name, status: 'spawned' });
   } catch (e) {
     res.status(500).json({ error: e.message });
