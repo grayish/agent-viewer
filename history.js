@@ -106,6 +106,12 @@ function resolveClaudeSessionId(homeDir, { projectPath, prompt, sinceTs }) {
 // ─── Codex CLI ───────────────────────────────────────────────────────────────
 
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/;
+
+// Codex injects <environment_context>, <user_instructions> and "# AGENTS.md
+// instructions for …" blocks as user messages before the real prompt.
+function isInjectedBlock(text) {
+  return /^\s*</.test(text) || /^\s*#\s*AGENTS\.md instructions/i.test(text);
+}
 const META_READ_BYTES = 256 * 1024;
 
 const _rolloutMetaCache = new Map(); // file -> { key, meta }
@@ -145,7 +151,7 @@ function readRolloutMeta(file) {
           .map(c => c.text)
           .join('\n')
           .trim();
-        if (text && !text.startsWith('<')) {
+        if (text && !isInjectedBlock(text)) {
           meta.firstPrompt = shorten(text);
           if (meta.id) break;
         }
@@ -264,8 +270,10 @@ function listCodexSessions(homeDir) {
 
   for (const s of byId.values()) {
     const named = names.get(s.sessionId);
-    if (named) s.title = named;
-    if (!s.title) s.title = s.lastPrompt || '(untitled)';
+    // Codex names a thread from its first message, which for exec/desktop
+    // runs is the injected AGENTS.md block — prefer the real prompt then.
+    if (named && !isInjectedBlock(named)) s.title = named;
+    if (!s.title || isInjectedBlock(s.title)) s.title = s.lastPrompt || named || '(untitled)';
   }
   return [...byId.values()];
 }

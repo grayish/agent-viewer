@@ -5,6 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const https = require('https');
 const ccm = require('./ccm');
+const tools = require('./tools');
+const history = require('./history');
 
 const app = express();
 app.use(express.json());
@@ -19,7 +21,7 @@ const SPAWN_PREFIX = 'agent-';
 // ─── Agent Registry ──────────────────────────────────────────────────────────
 
 let registry = {};
-const nonClaudeCache = new Map(); // sessionName -> timestamp (skip re-checking)
+const nonAgentCache = new Map(); // sessionName -> timestamp (skip re-checking sessions without a claude/codex process)
 
 // Detect our own tmux session so we can exclude it from discovery
 let ownTmuxSession = null;
@@ -34,6 +36,10 @@ function loadRegistry() {
   try {
     if (fs.existsSync(REGISTRY_FILE)) {
       registry = JSON.parse(fs.readFileSync(REGISTRY_FILE, 'utf-8'));
+      // Entries written before tool support are Claude agents
+      for (const reg of Object.values(registry)) {
+        if (!reg.tool) reg.tool = tools.DEFAULT_TOOL;
+      }
     }
   } catch (e) {
     console.error('Failed to load registry:', e.message);
@@ -120,7 +126,7 @@ async function refreshDiscoveredLabel(sessionName) {
   try {
     // Write prompt to temp file to avoid shell escaping issues
     const tmpFile = `/tmp/agent-viewer-label-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`;
-    const prompt = `This is terminal output from a Claude Code AI agent working on a coding task. Generate a short label (2-4 lowercase words, hyphenated, no quotes) summarizing what this agent is doing. Reply with ONLY the label.\n\n${output.substring(0, 500)}`;
+    const prompt = `This is terminal output from a ${tools.get(reg.tool).label} AI coding agent working on a coding task. Generate a short label (2-4 lowercase words, hyphenated, no quotes) summarizing what this agent is doing. Reply with ONLY the label.\n\n${output.substring(0, 500)}`;
     fs.writeFileSync(tmpFile, prompt, 'utf-8');
     
     const label = await new Promise((resolve, reject) => {
@@ -167,7 +173,7 @@ function stripAnsi(str) {
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, ''); // Control characters
 }
 
-// ─── Process Tree (for Claude detection) ─────────────────────────────────────
+// ─── Process Tree (for agent detection) ──────────────────────────────────────
 
 function buildProcessTree() {
   try {
@@ -190,26 +196,6 @@ function buildProcessTree() {
   } catch {
     return { children: {}, commands: {} };
   }
-}
-
-function hasClaudeDescendant(pid, tree) {
-  const queue = [String(pid)];
-  const visited = new Set();
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (visited.has(current)) continue;
-    visited.add(current);
-
-    const cmd = tree.commands[current] || '';
-    // Match "claude" as a command or versioned binary (e.g. .local/share/claude/versions/2.1.76)
-    if (/(?:^|\/)claude(?:\s|$)/.test(cmd) || /claude\/versions\//.test(cmd)) {
-      return true;
-    }
-
-    const kids = tree.children[current] || [];
-    queue.push(...kids);
-  }
-  return false;
 }
 
 // ─── Tmux Integration ────────────────────────────────────────────────────────
@@ -275,10 +261,11 @@ function isProcessAlive(pid) {
 }
 
 /**
- * Poll tmux pane until Claude Code is ready for input (showing prompt).
- * Returns true if ready, false if timed out.
+ * Poll the tmux pane until the agent CLI is ready for input (past its startup
+ * prompts, showing its input prompt). Returns true if ready, false on timeout.
  */
-async function waitForClaudeReady(sessionName, timeoutMs = 90000) {
+async function waitForReady(sessionName, toolId, timeoutMs = 90000) {
+  const tool = tools.get(toolId);
   const pollInterval = 500;
   const maxAttempts = Math.ceil(timeoutMs / pollInterval);
 
@@ -292,73 +279,67 @@ async function waitForClaudeReady(sessionName, timeoutMs = 90000) {
 
     const recentText = lines.slice(-8).map(l => l.trim()).join('\n');
 
-    // Detect interactive prompts that block Claude startup and dismiss them.
-    // IMPORTANT: Only auto-dismiss known STARTUP prompts, not user-facing
-    // selection/multi-select prompts that happen during task execution.
-    // Startup prompts have specific option text we can match on.
-    const isTrustPrompt = /No, exit/i.test(recentText) && /Yes, I accept/i.test(recentText);
-    const isSettingsError = /Exit and fix manually/i.test(recentText) && /Continue without/i.test(recentText);
-    // Claude Code 2.x Bypass Permissions prompt (shows numbered options 1/2)
-    const isBypassPrompt = /Bypass Permissions/i.test(recentText) && /Enter to confirm/i.test(recentText) && /Esc to cancel/i.test(recentText);
-    const isInfoPrompt = /Enter to confirm/i.test(recentText)
-      && !isTrustPrompt && !isSettingsError && !isBypassPrompt
-      // Don't auto-dismiss user selection prompts
-      && !/space to select/i.test(recentText)
-      && !/to navigate/i.test(recentText);
-
-    if (isTrustPrompt || isSettingsError || isBypassPrompt) {
-      console.log(`[SPAWN] Startup prompt detected for ${sessionName}, selecting option 2...`);
+    // Dismiss known STARTUP prompts only (trust dialogs, bypass-permission
+    // confirmations, info notices). User-facing selection prompts that happen
+    // during a task are never auto-dismissed — each adapter's list is explicit.
+    const startup = tool.startupPrompts.find(p => p.test(recentText));
+    if (startup) {
+      console.log(`[SPAWN] ${tool.label} startup prompt "${startup.name}" for ${sessionName}, sending ${startup.keys.join(' ')}...`);
       try {
-        // Send '2' directly to select option 2, then Enter
-        // (works for both trust prompt and bypass permissions prompt)
-        execSync(`tmux send-keys -t ${sessionName} 2`, { encoding: 'utf-8', timeout: 3000 });
-        await new Promise(r => setTimeout(r, 300));
-        execSync(`tmux send-keys -t ${sessionName} Enter`, { encoding: 'utf-8', timeout: 3000 });
+        for (const key of startup.keys) {
+          execSync(`tmux send-keys -t ${sessionName} ${key}`, { encoding: 'utf-8', timeout: 3000 });
+          await new Promise(r => setTimeout(r, 300));
+        }
       } catch (e) {
         console.log(`[SPAWN] Failed to dismiss prompt for ${sessionName}: ${e.message}`);
       }
       continue;
     }
 
-    if (isInfoPrompt) {
-      // Info-only prompts (e.g. Chrome extension notice): just press Enter
-      console.log(`[SPAWN] Info prompt detected for ${sessionName}, pressing Enter...`);
-      try {
-        execSync(`tmux send-keys -t ${sessionName} Enter`, { encoding: 'utf-8', timeout: 3000 });
-      } catch (e) {
-        console.log(`[SPAWN] Failed to dismiss info prompt for ${sessionName}: ${e.message}`);
-      }
-      continue;
-    }
-
-    // If Claude is actively running a task, it's past startup prompts
-    if (/esc to interrupt/i.test(recentText)) return true;
-
-    // Check if Claude is showing its input prompt (ready for input)
-    const lastLine = lines[lines.length - 1].trim();
-    if (/^>\s*$/.test(lastLine) || /^❯\s*$/.test(lastLine) || /^❯\s+\S/.test(lastLine)) {
-      return true;
-    }
-
-    // Also ready if showing common idle signals
-    if (/what.*would.*like/i.test(recentText) || /can i help/i.test(recentText)) {
-      return true;
-    }
+    if (tool.isReady(lines, recentText)) return true;
   }
 
-  console.log(`[SPAWN] waitForClaudeReady timed out for ${sessionName} after ${timeoutMs}ms`);
+  console.log(`[SPAWN] waitForReady(${tool.id}) timed out for ${sessionName} after ${timeoutMs}ms`);
   return false;
 }
 
-function buildCcmEnvFlags(profileName) {
+// "-e CLAUDE_CONFIG_DIR='…' -e CCM_ACTIVE_PROFILE='…'" (or the CODEX_HOME pair)
+// for tmux new-session; '' when no profile applies.
+function buildEnvFlags(toolId, profileName) {
   if (!profileName) return '';
-  const profiles = ccm.listProfiles();
-  const found = profiles.find(p => p.name === profileName);
-  if (!found) return '';
-  return `-e CLAUDE_CONFIG_DIR=${found.configDir} -e CCM_ACTIVE_PROFILE=${profileName}`;
+  return ccm.envFlagsForProfile(profileName, toolId);
 }
 
-async function spawnAgent(projectPath, prompt, profile, model) {
+// Errors caused by bad input get a 400 instead of a 500
+function errStatus(e) {
+  return /^(Invalid|Unknown tool|Profile |projectPath|sessionId)/.test(e.message || '') ? 400 : 500;
+}
+
+/**
+ * Spawn a new agent in its own tmux session.
+ *   opts.projectPath      working directory
+ *   opts.prompt           initial prompt ('' to just open the CLI)
+ *   opts.tool             'claude' | 'codex' (default claude)
+ *   opts.profile          ccm profile name (default: the tool's active profile in the server env)
+ *   opts.model            model override, validated by the tool adapter
+ *   opts.resumeSessionId  resume this tool session instead of starting fresh
+ *   opts.label            label seed when there is no prompt (e.g. a resumed session's title)
+ */
+async function spawnAgent(opts) {
+  let { projectPath } = opts;
+  const prompt = opts.prompt || '';
+  const toolId = tools.normalizeId(opts.tool);
+  const tool = tools.get(toolId);
+  const model = opts.model || null;
+  const resumeSessionId = opts.resumeSessionId || null;
+
+  if (!tools.isInstalled(toolId)) {
+    throw new Error(`Unknown tool binary: ${tool.binary} is not on PATH`);
+  }
+  if (opts.profile && !ccm.findProfile(opts.profile, toolId)) {
+    throw new Error(`Profile ${opts.profile} is not a ${tool.label} profile`);
+  }
+
   // Expand ~ to home directory
   if (projectPath.startsWith('~')) {
     projectPath = path.join(os.homedir(), projectPath.slice(1));
@@ -367,7 +348,8 @@ async function spawnAgent(projectPath, prompt, profile, model) {
   projectPath = path.resolve(projectPath);
 
   // Use fallback label immediately for fast spawn, then upgrade via LLM async
-  const quickLabel = fallbackLabel(prompt);
+  const labelSource = prompt || opts.label || '';
+  const quickLabel = fallbackLabel(labelSource);
   const safeName = SPAWN_PREFIX + quickLabel.replace(/[^a-zA-Z0-9_-]/g, '-');
 
   // Deduplicate if name exists
@@ -379,17 +361,17 @@ async function spawnAgent(projectPath, prompt, profile, model) {
 
   // Verify project path exists
   if (!fs.existsSync(projectPath)) {
-    throw new Error(`Project path does not exist: ${projectPath}`);
+    throw new Error(`projectPath does not exist: ${projectPath}`);
   }
 
-  // Build claude command with optional model flag
-  const modelFlag = model ? ` --model ${model}` : '';
-  const claudeCmd = `claude --chrome --dangerously-skip-permissions${modelFlag}`;
-  const effectiveProfile = profile || ccm.getActiveProfile();
-  const envFlags = buildCcmEnvFlags(effectiveProfile);
-  const tmuxCmd = `tmux new-session -d ${envFlags} -s ${finalName} -c "${projectPath}" '${claudeCmd}'`;
+  // The adapter builds the CLI command (and validates model / session id);
+  // the profile becomes tmux -e env flags so the CLI picks up its own config dir.
+  const agentCmd = tool.buildCommand({ model, resumeSessionId });
+  const effectiveProfile = opts.profile || ccm.getActiveProfile(toolId);
+  const envFlags = buildEnvFlags(toolId, effectiveProfile);
+  const tmuxCmd = `tmux new-session -d ${envFlags} -s ${finalName} -c "${projectPath}" '${agentCmd}'`;
 
-  console.log(`[SPAWN] quickLabel=${quickLabel} name=${finalName}`);
+  console.log(`[SPAWN] tool=${toolId} quickLabel=${quickLabel} name=${finalName}`);
   console.log(`[SPAWN] projectPath=${projectPath}`);
   console.log(`[SPAWN] cmd: ${tmuxCmd}`);
 
@@ -405,11 +387,13 @@ async function spawnAgent(projectPath, prompt, profile, model) {
   }, 1000);
 
   registry[finalName] = {
+    tool: toolId,
     label: quickLabel,
     projectPath,
     prompt,
     profile: effectiveProfile,
-    model: model || null,
+    model,
+    sessionId: resumeSessionId,
     createdAt: Date.now(),
     state: 'running',
     initialPromptSent: false,
@@ -417,21 +401,23 @@ async function spawnAgent(projectPath, prompt, profile, model) {
   saveRegistry();
 
   // Async: upgrade label via LLM in background (UI updates via SSE)
-  generateSmartLabel(prompt).then(smartLabel => {
-    if (smartLabel !== quickLabel && registry[finalName]) {
-      console.log(`[SPAWN] label upgraded: "${quickLabel}" → "${smartLabel}"`);
-      registry[finalName].label = smartLabel;
-      saveRegistry();
-    }
-  }).catch(e => {
-    console.log(`[SPAWN] async label upgrade failed, keeping fallback: ${e.message}`);
-  });
+  if (labelSource) {
+    generateSmartLabel(labelSource).then(smartLabel => {
+      if (smartLabel !== quickLabel && registry[finalName]) {
+        console.log(`[SPAWN] label upgraded: "${quickLabel}" → "${smartLabel}"`);
+        registry[finalName].label = smartLabel;
+        saveRegistry();
+      }
+    }).catch(e => {
+      console.log(`[SPAWN] async label upgrade failed, keeping fallback: ${e.message}`);
+    });
+  }
 
   if (prompt) {
-    // Wait for Claude to be ready (past trust prompt) before sending
-    waitForClaudeReady(finalName).then(ready => {
+    // Wait for the CLI to be ready (past its startup prompts) before sending
+    waitForReady(finalName, toolId).then(ready => {
       if (!ready) {
-        console.log(`[SPAWN] Claude not ready for ${finalName}, sending prompt anyway`);
+        console.log(`[SPAWN] ${tool.label} not ready for ${finalName}, sending prompt anyway`);
       }
       console.log(`[SPAWN] sending initial prompt to ${finalName}: ${prompt.substring(0, 80)}...`);
       const sent = sendToAgent(finalName, prompt);
@@ -441,7 +427,7 @@ async function spawnAgent(projectPath, prompt, profile, model) {
         // Set lastMessageSentAt to engage the 10s "running" grace period
         // (mirrors the explicit /api/agents/:name/send endpoint behavior).
         // Without this, state can flip to `idle` during the banner-render
-        // window before claude has even seen the prompt — confusing pollers
+        // window before the CLI has even seen the prompt — confusing pollers
         // that wait for idle.
         if (sent) {
           registry[finalName].lastMessageSentAt = Date.now();
@@ -510,6 +496,7 @@ function killAgent(sessionName) {
 function detectAgentState(sessionName, sessionsCache) {
   const reg = registry[sessionName];
   if (!reg) return 'unknown';
+  const tool = tools.get(reg.tool);
 
   const session = sessionsCache
     ? sessionsCache.find(s => s.name === sessionName)
@@ -521,7 +508,7 @@ function detectAgentState(sessionName, sessionsCache) {
   if (!isProcessAlive(pid)) return 'completed';
 
   // Grace period: if a message was recently sent, treat as running
-  // (Claude may not have started producing output yet)
+  // (the CLI may not have started producing output yet)
   if (reg.lastMessageSentAt && (Date.now() - reg.lastMessageSentAt) < 10000) {
     return 'running';
   }
@@ -535,80 +522,37 @@ function detectAgentState(sessionName, sessionsCache) {
   const recentText = lines.slice(-8).map(l => l.trim()).join('\n');
 
   // Check for interactive TUI prompts FIRST (before "esc to interrupt"),
-  // because Claude's status bar may show "esc to interrupt" while an
+  // because the status bar may show "esc to interrupt" while an
   // interactive selection/permission prompt is also visible.
-  const interactivePromptPatterns = [
-    /enter to select/i,                    // Single-select TUI prompt
-    /space to select/i,                    // Multi-select TUI prompt
-    /to navigate.*esc to cancel/i,         // General TUI selection hint
-    /Allow\s+(once|always)/i,              // Permission prompt options
-    /yes.*no.*always allow/i,             // Permission choice UI
-    /ctrl.g to edit/i,                     // Plan approval prompt
-  ];
-
-  if (interactivePromptPatterns.some(p => p.test(recentText))) {
+  if (tool.interactivePatterns.some(p => p.test(recentText))) {
     return 'idle';
   }
 
-  // Claude Code's status bar shows "esc to interrupt" only when actively running
-  if (/esc to interrupt/i.test(recentText)) {
+  // Both CLIs show "esc to interrupt" only while a turn is running
+  if (tool.runningPatterns.some(p => p.test(recentText))) {
     return 'running';
   }
 
-  // Filter out persistent UI elements (status bar, separators, empty prompt)
-  // and transient post-response status indicators to find the actual last
-  // content line. Claude shows lines like "✻ Churned for 1s" / "✻ Brewed for 2s"
-  // / "✻ Cogitated for 4s" after a turn finishes — these are UI chrome, not
-  // content, so they must not become the "last content line".
-  const uiNoise = [
-    /bypass permissions/i,
-    /shift.?tab to cycle/i,
-    /ctrl.?t to hide/i,
-    /^[─━═]+$/,
-    /^❯\s*$/,
-    /^[✻●◯○]\s+\w+\s+for\s+\d+/i,         // post-response status spinner
-    /for agents/i,                          // "← for agents" footer hint
-  ];
-  const contentLines = lines.filter(l => !uiNoise.some(p => p.test(l.trim())));
+  // Filter out persistent UI elements (status bar, composer, separators) and
+  // transient post-response status indicators to find the actual last
+  // content line. Claude shows lines like "✻ Churned for 1s" after a turn;
+  // Codex keeps its "› Ask Codex to do anything" composer and a footer
+  // ("gpt-5 · /path · 90% context left") on screen at all times.
+  const contentLines = lines.filter(l => !tool.uiNoise.some(p => p.test(l.trim())));
 
   if (contentLines.length === 0) return 'running';
 
   const lastLine = contentLines[contentLines.length - 1].trim();
 
-  const idlePatterns = [
-    /^>\s*$/,
-    /^>\s+$/,
-    /^\$\s*$/,
-    /^❯\s*$/,
-    /^❯\s+\S/,                            // Prompt with previous input visible
-    /has completed/i,
-    /what.*would.*like/i,
-    /anything.*else/i,
-    /can i help/i,
-    /waiting for input/i,
-  ];
-
-  if (idlePatterns.some(p => p.test(lastLine))) {
+  if (tool.idlePatterns.some(p => p.test(lastLine))) {
     return 'idle';
   }
 
-  // Check last several content lines for signs Claude is waiting for user input
+  // Check last several content lines for signs the CLI is waiting for user input
   // (permission prompts, questions, plan approvals, etc.)
   const recentContent = contentLines.slice(-8).map(l => l.trim()).join('\n');
 
-  const waitingForInputPatterns = [
-    /do you want to proceed/i,             // Plan/action approval
-    /shall I proceed/i,                    // Asking to proceed
-    /should I proceed/i,                   // Asking to proceed
-    /approve|deny|reject/i,               // Approval prompt
-    /\(y\/n\)/i,                           // y/n prompt
-    /enter a value|enter to confirm/i,     // Input prompt
-    /select.*option/i,                     // Selection prompt
-    /choose.*from/i,                       // Choice prompt
-    /press enter to send/i,               // Message input prompt
-  ];
-
-  if (waitingForInputPatterns.some(p => p.test(recentContent))) {
+  if (tool.waitingForInputPatterns.some(p => p.test(recentContent))) {
     return 'idle';
   }
 
@@ -618,9 +562,9 @@ function detectAgentState(sessionName, sessionsCache) {
   //   - "esc to interrupt" (true active running),
   //   - empty pane (running),
   // and the last content line doesn't match any explicit idle/waiting marker.
-  // claude REPL in this state is sitting at the empty `❯` prompt — return
+  // The REPL in this state is sitting at its empty prompt (`❯` / `›`) — return
   // idle. The previous default of `running` left ended sessions stuck because
-  // claude does not naturally show idle-pattern text after a normal response.
+  // the CLIs do not naturally show idle-pattern text after a normal response.
   // Hermes-side wait_until_idle requires observing `running` first, so a
   // brief misclassification during in-flight tool calls cannot cause early
   // return.
@@ -628,74 +572,30 @@ function detectAgentState(sessionName, sessionsCache) {
 }
 
 /**
- * Detect the type of interactive prompt Claude is showing (if any).
+ * Detect the type of interactive prompt the CLI is showing (if any).
  * Returns: 'select' | 'multiselect' | 'permission' | 'yesno' | 'plan' | null
  */
-function detectPromptType(sessionName) {
+function detectPromptType(sessionName, toolId) {
   const rawOutput = capturePaneOutput(sessionName, 50);
   const output = stripAnsi(rawOutput);
   const lines = output.split('\n').filter(l => l.trim() !== '');
   if (lines.length === 0) return null;
 
   const recentText = lines.slice(-20).map(l => l.trim()).join('\n');
-
-  // Multi-select: "Space to select · Enter to confirm"
-  if (/space to select/i.test(recentText) && /enter to confirm/i.test(recentText)) {
-    return 'multiselect';
-  }
-
-  // Permission prompt: "Allow once" / "Allow always" / "Deny"
-  if (/allow\s+(once|always)/i.test(recentText) && /deny/i.test(recentText)) {
-    return 'permission';
-  }
-
-  // Plan approval: check BEFORE generic select since plan prompts also show "enter to select"
-  if (/ctrl.g to edit/i.test(recentText) ||
-      (/manually approve/i.test(recentText) && /\d\.\s/.test(recentText)) ||
-      (/execute.*plan/i.test(recentText) && /\d\.\s/.test(recentText))) {
-    return 'plan';
-  }
-
-  // Single select: "Enter to select · ↑/↓ to navigate"
-  if (/enter to select/i.test(recentText) && /to navigate/i.test(recentText)) {
-    return 'select';
-  }
-
-  // Yes/No prompt
-  if (/\(y\/n\)/i.test(recentText) || (/yes.*no/i.test(recentText) && /do you want|shall i|should i/i.test(recentText))) {
-    return 'yesno';
-  }
-
-  // Generic numbered options fallback (AskUserQuestion, menus, etc.)
-  // Match if there are multiple numbered lines like "1. ...\n2. ..." in recent output
-  const numberedLines = recentText.split('\n').filter(l => /^\s*\d+[.)]\s/.test(l));
-  if (numberedLines.length >= 2) {
-    return 'select';
-  }
-
-  return null;
+  return tools.get(toolId).promptType(recentText);
 }
 
-const NOISE_PATTERNS = [
-  /bypass permissions/i,
-  /shift.?tab to cycle/i,
-  /ctrl.?t to hide/i,
-  /press enter to send/i,
-  /waiting for input/i,
-  /^[>❯$]\s*$/,
-  /^\s*$/,
-];
-
-function getLastActivity(sessionName) {
+function getLastActivity(sessionName, toolId) {
   const rawOutput = capturePaneOutput(sessionName, 30);
   const lines = rawOutput.split('\n');
+  const noise = tools.get(toolId).activityNoise;
 
   // Collect last 3 meaningful lines (raw, with ANSI)
   const meaningful = [];
   for (let i = lines.length - 1; i >= 0 && meaningful.length < 3; i--) {
     const clean = stripAnsi(lines[i]).trim();
     if (!clean) continue;
-    if (NOISE_PATTERNS.some(p => p.test(clean))) continue;
+    if (noise.some(p => p.test(clean))) continue;
     meaningful.unshift(lines[i]);
   }
   return meaningful.join('\n');
@@ -727,57 +627,93 @@ function buildAgentInfo(sessionName, sessionsCache) {
   }
 
   // Detect interactive prompt type for non-completed agents
-  const promptType = state !== 'completed' ? detectPromptType(sessionName) : null;
+  const promptType = state !== 'completed' ? detectPromptType(sessionName, reg.tool) : null;
 
   return {
     name: sessionName,
+    tool: tools.normalizeId(reg.tool),
     label: reg.label || sessionName,
     projectPath: reg.projectPath || '',
     prompt: reg.prompt || '',
     profile: reg.profile || null,
     model: reg.model || null,
+    sessionId: reg.sessionId || null,
     state,
     promptType,
     createdAt: reg.createdAt || 0,
     idleSince: reg.idleSince || null,
     completedAt: reg.completedAt || null,
-    lastActivity: state !== 'completed' ? getLastActivity(sessionName) : '',
+    lastActivity: state !== 'completed' ? getLastActivity(sessionName, reg.tool) : '',
     discovered: reg.discovered || false,
   };
 }
 
 // ─── Discovery + Aggregation ─────────────────────────────────────────────────
 
+const SESSION_ID_RETRY_MS = 15000;
+const SESSION_ID_MAX_ATTEMPTS = 20;
+
+// Learn the session id behind a viewer-spawned agent: the CLI appends the
+// initial prompt to its history log shortly after receiving it. Knowing the id
+// lets RESUME target that exact session instead of "most recent in this cwd".
+function resolveAgentSessionId(name) {
+  const reg = registry[name];
+  if (!reg || reg.sessionId || !reg.initialPromptSent || !reg.prompt || reg.state === 'completed') return;
+  if ((reg.sessionIdAttempts || 0) >= SESSION_ID_MAX_ATTEMPTS) return;
+  if (reg.sessionIdCheckedAt && Date.now() - reg.sessionIdCheckedAt < SESSION_ID_RETRY_MS) return;
+  reg.sessionIdCheckedAt = Date.now();
+  reg.sessionIdAttempts = (reg.sessionIdAttempts || 0) + 1;
+
+  const toolId = tools.normalizeId(reg.tool);
+  const homeDir = ccm.homeDirFor(toolId, reg.profile);
+  const sessionId = history.resolveSessionId(toolId, homeDir, {
+    projectPath: reg.projectPath,
+    prompt: reg.prompt,
+    sinceTs: reg.createdAt,
+  });
+  if (sessionId) {
+    reg.sessionId = sessionId;
+    delete reg.sessionIdAttempts;
+    delete reg.sessionIdCheckedAt;
+    console.log(`[SESSION] ${name} → ${toolId} session ${sessionId}`);
+  }
+}
+
 function getAllAgents() {
   const sessions = listTmuxSessions();
   const processTree = buildProcessTree();
 
-  // Discover Claude sessions not yet in registry
+  // Discover claude/codex sessions not yet in registry
   for (const session of sessions) {
     if (session.name === ownTmuxSession) continue;
     if (registry[session.name]) continue;
 
-    // Check non-Claude cache (re-check every 30s)
-    const cached = nonClaudeCache.get(session.name);
+    // Check non-agent cache (re-check every 30s)
+    const cached = nonAgentCache.get(session.name);
     if (cached && Date.now() - cached < 30000) continue;
 
     const panePid = getSessionPid(session.name);
     if (!panePid) continue;
 
-    if (hasClaudeDescendant(panePid, processTree)) {
+    const found = tools.findAgentProcess(panePid, processTree);
+    if (found) {
       registry[session.name] = {
+        tool: found.tool,
         label: session.name,
         projectPath: getPaneCurrentPath(session.name),
         prompt: '',
-        profile: ccm.detectProfileFromPid(panePid),
+        // Read the env of the CLI process itself (a shell may carry both
+        // CLAUDE_CONFIG_DIR and CODEX_HOME) and only the var for its tool
+        profile: ccm.detectProfileFromPid(found.pid, found.tool),
         createdAt: session.created,
         state: 'running',
         discovered: true,
       };
+      console.log(`[DISCOVER] ${session.name}: ${found.tool} (pid ${found.pid}, profile ${registry[session.name].profile || '?'})`);
       // Async: generate a smart label from pane output
       refreshDiscoveredLabel(session.name);
     } else {
-      nonClaudeCache.set(session.name, Date.now());
+      nonAgentCache.set(session.name, Date.now());
     }
   }
 
@@ -802,6 +738,7 @@ function getAllAgents() {
   const agents = [];
   for (const name of Object.keys(registry)) {
     agents.push(buildAgentInfo(name, sessions));
+    resolveAgentSessionId(name);
   }
 
   saveRegistry();
@@ -829,16 +766,33 @@ app.get('/api/recent-projects', (req, res) => {
   }
 });
 
+// Which agent CLIs are installed, plus model suggestions (Codex reads the
+// selected profile's config.toml, so pass ?profile= to refresh them)
+app.get('/api/tools', (req, res) => {
+  try {
+    const list = tools.list().map(t => ({
+      ...t,
+      modelSuggestions: tools.get(t.id).modelSuggestions(ccm.homeDirFor(t.id, req.query.profile)),
+    }));
+    res.json({ default: tools.DEFAULT_TOOL, tools: list });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.get('/api/ccm/profiles', (req, res) => {
   try {
     const profiles = ccm.listProfiles();
+    const active = Object.fromEntries(tools.list().map(t => [t.id, ccm.getActiveProfile(t.id)]));
     if (!ccm.isCcmAvailable() || profiles.length === 0) {
-      return res.json({ available: false, active: null, profiles: [] });
+      return res.json({ available: false, active, profiles: [] });
     }
     res.json({
       available: true,
-      active: ccm.getActiveProfile(),
-      profiles: profiles.map(p => ({ name: p.name, authenticated: p.authenticated })),
+      active,
+      profiles: profiles.map(p => ({
+        name: p.name, tool: p.tool, authenticated: p.authenticated, email: p.email,
+      })),
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -855,14 +809,17 @@ app.get('/api/agents', (req, res) => {
 
 app.post('/api/agents', async (req, res) => {
   try {
-    const { projectPath, prompt, profile, model } = req.body;
+    const { projectPath, prompt, profile, model, tool } = req.body;
     if (!projectPath || !prompt) {
       return res.status(400).json({ error: 'projectPath and prompt are required' });
     }
-    const name = await spawnAgent(projectPath, prompt, profile, model);
+    if (tool && !tools.has(tool)) {
+      return res.status(400).json({ error: `Unknown tool: ${tool}` });
+    }
+    const name = await spawnAgent({ projectPath, prompt, tool, profile, model });
     res.json({ name, status: 'spawned' });
   } catch (e) {
-    res.status(500).json({ error: e.message });
+    res.status(errStatus(e)).json({ error: e.message });
   }
 });
 
@@ -876,30 +833,41 @@ app.post('/api/agents/:name/send', (req, res) => {
 
     const reg = registry[name];
 
-    // If agent is completed/dead, re-spawn it in the same project
+    // If agent is completed/dead, re-spawn it in the same project with the
+    // same tool / profile / model — this starts a NEW tool session
     if (reg && reg.state === 'completed') {
       const projectPath = reg.projectPath || '.';
-      const modelFlag = reg.model ? ` --model ${reg.model}` : '';
-      const claudeCmd = `claude --chrome --dangerously-skip-permissions${modelFlag}`;
-      const envFlags = buildCcmEnvFlags(reg.profile);
+      const toolId = tools.normalizeId(reg.tool);
+      const agentCmd = tools.get(toolId).buildCommand({ model: reg.model });
+      const envFlags = buildEnvFlags(toolId, reg.profile);
 
       execSync(
-        `tmux new-session -d ${envFlags} -s ${name} -c "${projectPath}" '${claudeCmd}'`,
+        `tmux new-session -d ${envFlags} -s ${name} -c "${projectPath}" '${agentCmd}'`,
         { encoding: 'utf-8', timeout: 10000 }
       );
 
+      reg.tool = toolId;
       reg.state = 'running';
       reg.prompt = message;
+      reg.sessionId = null;          // a fresh session; resolved again from the history log
+      reg.initialPromptSent = false;
+      delete reg.sessionIdAttempts;
+      delete reg.sessionIdCheckedAt;
       delete reg.idleSince;
       delete reg.completedAt;
       saveRegistry();
 
-      // Wait for Claude to be ready (past trust prompt) before sending
-      waitForClaudeReady(name).then(ready => {
+      // Wait for the CLI to be ready (past startup prompts) before sending
+      waitForReady(name, toolId).then(ready => {
         if (!ready) {
-          console.log(`[RESPAWN] Claude not ready for ${name}, sending prompt anyway`);
+          console.log(`[RESPAWN] ${toolId} not ready for ${name}, sending prompt anyway`);
         }
-        sendToAgent(name, message);
+        const sent = sendToAgent(name, message);
+        if (registry[name]) {
+          registry[name].initialPromptSent = true;
+          if (sent) registry[name].lastMessageSentAt = Date.now();
+          saveRegistry();
+        }
       });
 
       return res.json({ status: 'respawned' });
@@ -923,7 +891,10 @@ app.post('/api/agents/:name/send', (req, res) => {
   }
 });
 
-// Resume a completed agent using Claude's --continue flag
+// Resume a completed agent's conversation. When the session id is known
+// (resolved from the history log after spawn, or set by /api/history/resume)
+// the exact session is reopened; otherwise the tool's "most recent session in
+// this directory" form is used (claude --continue / codex resume --last).
 app.post('/api/agents/:name/resume', (req, res) => {
   try {
     const { name } = req.params;
@@ -937,23 +908,106 @@ app.post('/api/agents/:name/resume', (req, res) => {
     }
 
     const projectPath = reg.projectPath || '.';
-    const claudeCmd = 'claude --continue --dangerously-skip-permissions';
-    const envFlags = buildCcmEnvFlags(reg.profile);
+    const toolId = tools.normalizeId(reg.tool);
+    const agentCmd = tools.get(toolId).buildCommand({
+      model: reg.model,
+      resumeSessionId: reg.sessionId || null,
+      continueLast: !reg.sessionId,
+    });
+    const envFlags = buildEnvFlags(toolId, reg.profile);
 
     execSync(
-      `tmux new-session -d ${envFlags} -s ${name} -c "${projectPath}" '${claudeCmd}'`,
+      `tmux new-session -d ${envFlags} -s ${name} -c "${projectPath}" '${agentCmd}'`,
       { encoding: 'utf-8', timeout: 10000 }
     );
 
+    reg.tool = toolId;
     reg.state = 'running';
     delete reg.idleSince;
     delete reg.completedAt;
     saveRegistry();
 
-    console.log(`[RESUME] Resumed agent ${name} in ${projectPath}`);
-    res.json({ status: 'resumed' });
+    console.log(`[RESUME] Resumed ${toolId} agent ${name} in ${projectPath} (${reg.sessionId ? `session ${reg.sessionId}` : 'most recent session'})`);
+    res.json({ status: 'resumed', sessionId: reg.sessionId || null });
+  } catch (e) {
+    res.status(errStatus(e)).json({ error: e.message });
+  }
+});
+
+// ─── Session History ─────────────────────────────────────────────────────────
+
+// Past sessions of a tool, read from each profile's own history log.
+//   ?tool=claude|codex   (default claude)
+//   ?profile=<name>      one profile; default: every profile of that tool
+//   ?limit=N             (default 200, max 500)
+// Without ccm profiles the tool's default home (~/.claude, ~/.codex, or the
+// server's CLAUDE_CONFIG_DIR / CODEX_HOME) is read as a single unnamed profile.
+app.get('/api/history', (req, res) => {
+  try {
+    const toolId = req.query.tool || tools.DEFAULT_TOOL;
+    if (!tools.has(toolId)) {
+      return res.status(400).json({ error: `Unknown tool: ${toolId}` });
+    }
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 200));
+    const profiles = ccm.listProfiles().filter(p => p.tool === toolId);
+
+    let targets;
+    if (req.query.profile) {
+      const p = profiles.find(x => x.name === req.query.profile);
+      if (!p) return res.status(404).json({ error: `Profile ${req.query.profile} is not a ${toolId} profile` });
+      targets = [{ profile: p.name, homeDir: p.configDir }];
+    } else if (profiles.length > 0) {
+      targets = profiles.map(p => ({ profile: p.name, homeDir: p.configDir }));
+    } else {
+      targets = [{ profile: null, homeDir: ccm.homeDirFor(toolId, null) }];
+    }
+
+    const sessions = [];
+    for (const t of targets) {
+      for (const sess of history.listSessions(toolId, t.homeDir, { limit })) {
+        sessions.push({ ...sess, profile: t.profile });
+      }
+    }
+    sessions.sort((a, b) => b.lastAt - a.lastAt);
+    res.json({ tool: toolId, sessions: sessions.slice(0, limit) });
   } catch (e) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+// Reopen a past session as a new agent card:
+//   { tool, profile, sessionId, projectPath, prompt?, title? }
+// Runs `claude --resume <id>` / `codex resume <id>` in projectPath; the
+// optional prompt is sent once the CLI is ready.
+app.post('/api/history/resume', async (req, res) => {
+  try {
+    const { tool, profile, sessionId, projectPath, prompt, title } = req.body || {};
+    if (!tools.has(tool)) {
+      return res.status(400).json({ error: `Unknown tool: ${tool}` });
+    }
+    if (!sessionId) {
+      return res.status(400).json({ error: 'sessionId is required' });
+    }
+    if (!projectPath) {
+      return res.status(400).json({ error: 'projectPath is required (this session has no recorded working directory)' });
+    }
+    // Both CLIs lock a session while it is open — a second resume would exit at once
+    const holder = Object.entries(registry).find(([, r]) => r.sessionId === sessionId && r.state !== 'completed');
+    if (holder) {
+      return res.status(409).json({ error: `Session is already open in agent ${holder[0]}` });
+    }
+    const name = await spawnAgent({
+      tool,
+      profile: profile || null,
+      projectPath,
+      prompt: prompt || '',
+      resumeSessionId: sessionId,
+      label: title || `resume-${String(sessionId).slice(0, 8)}`,
+    });
+    console.log(`[HISTORY] Resumed ${tool} session ${sessionId} as ${name}`);
+    res.json({ name, status: 'resumed' });
+  } catch (e) {
+    res.status(errStatus(e)).json({ error: e.message });
   }
 });
 

@@ -238,6 +238,129 @@ header .status-bar .dot {
   border-left: 4px dotted #444 !important;
 }
 
+/* Tool identity: same legend as `ccm list` (✱ claude / ⬢ codex) */
+.tool-glyph {
+  display: inline-block;
+  margin-right: 6px;
+  font-size: 11px;
+}
+.tool-glyph.claude { color: #d97757; }
+.tool-glyph.codex { color: #10a37f; }
+
+.tool-chips {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tool-chip {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  cursor: pointer;
+  user-select: none;
+}
+.tool-chip.claude.active { border-color: #d97757; color: #d97757; }
+.tool-chip.codex.active { border-color: #10a37f; color: #10a37f; }
+.tool-chip.disabled { opacity: 0.35; cursor: not-allowed; }
+
+.history-btn {
+  border-color: var(--dim);
+  color: var(--white);
+}
+.history-btn:hover {
+  background: var(--white);
+  color: var(--bg);
+}
+.history-modal { width: 760px; }
+.history-toolbar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.history-toolbar select,
+.history-toolbar input {
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--white);
+  font-family: var(--font);
+  font-size: 12px;
+  padding: 6px 8px;
+  outline: none;
+}
+.history-toolbar select { appearance: none; cursor: pointer; }
+.history-toolbar input { flex: 1; min-width: 160px; }
+.history-toolbar select:focus,
+.history-toolbar input:focus { border-color: var(--green); }
+.history-list {
+  max-height: 55vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+}
+.history-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-bottom: 1px solid #222;
+  font-size: 12px;
+}
+.history-row:last-child { border-bottom: none; }
+.history-row.unresumable { opacity: 0.45; }
+.history-main { flex: 1; min-width: 0; }
+.history-title {
+  color: var(--white);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.history-meta {
+  color: var(--dim);
+  font-size: 11px;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.history-row .profile-badge {
+  padding: 2px 6px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: bold;
+  color: #000;
+  white-space: nowrap;
+}
+.history-row button {
+  background: transparent;
+  border: 1px solid var(--green);
+  color: var(--green);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.history-row button:hover { background: var(--green); color: #000; }
+.history-row button:disabled {
+  border-color: var(--dim);
+  color: var(--dim);
+  background: transparent;
+  cursor: not-allowed;
+}
+.history-empty {
+  padding: 24px;
+  text-align: center;
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 2px;
+}
+
 .profile-filter {
   padding: 8px 16px;
   background: #1a1a1a;
@@ -1353,7 +1476,10 @@ header .status-bar .dot {
     <span class="dot"></span>
     <span id="connectionStatus">CONNECTING...</span>
   </div>
-  <button class="spawn-btn" onclick="openSpawnModal()">[+ SPAWN] <span style="color:var(--dim);font-size:10px;font-weight:400">(N)</span></button>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="spawn-btn history-btn" onclick="openHistoryModal()">[HISTORY] <span style="color:var(--dim);font-size:10px;font-weight:400">(H)</span></button>
+    <button class="spawn-btn" onclick="openSpawnModal()">[+ SPAWN] <span style="color:var(--dim);font-size:10px;font-weight:400">(N)</span></button>
+  </div>
 </header>
 
 <!-- ─── MOBILE TAB BAR ─────────────────────────────────────────────── -->
@@ -1411,6 +1537,24 @@ header .status-bar .dot {
 <!-- ─── MOBILE FAB ─────────────────────────────────────────────────── -->
 <button class="fab" onclick="openSpawnModal()">+</button>
 
+<!-- ─── HISTORY MODAL ──────────────────────────────────────────────── -->
+<div class="modal-overlay" id="historyModal">
+  <div class="modal history-modal">
+    <div class="modal-header">SESSION HISTORY</div>
+    <div class="modal-body">
+      <div class="history-toolbar">
+        <div class="tool-chips" id="historyToolChips"></div>
+        <select id="historyProfile" onchange="loadHistory()" style="display:none"></select>
+        <input type="text" id="historyFilter" placeholder="filter by title or project..." autocomplete="off" oninput="renderHistory()" />
+      </div>
+      <div class="history-list" id="historyList"><div class="history-empty">LOADING...</div></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-cancel" onclick="closeHistoryModal()">CLOSE</button>
+    </div>
+  </div>
+</div>
+
 <!-- ─── SPAWN MODAL ────────────────────────────────────────────────── -->
 <div class="modal-overlay" id="spawnModal">
   <div class="modal">
@@ -1433,24 +1577,23 @@ header .status-bar .dot {
         </div>
         <div class="folder-picker" id="folderPicker"></div>
       </div>
+      <div class="form-field" id="toolSelectorWrap" style="display: none;">
+        <label>TOOL</label>
+        <div class="tool-chips" id="toolChips"></div>
+      </div>
       <div class="form-field" id="profileSelectorWrap" style="display: none;">
         <label>PROFILE</label>
         <div class="input-row">
           <span class="input-prefix">&gt;_</span>
-          <select id="spawnProfile" style="flex: 1; padding: 8px; background: var(--bg, #111); color: var(--fg, #eee); border: 1px solid var(--dim, #444); font-family: inherit;"></select>
+          <select id="spawnProfile" onchange="onSpawnProfileChange()" style="flex: 1; padding: 8px; background: var(--bg, #111); color: var(--fg, #eee); border: 1px solid var(--dim, #444); font-family: inherit;"></select>
         </div>
       </div>
       <div class="form-field">
         <label>MODEL</label>
         <div class="input-row">
           <span class="input-prefix">⚙</span>
-          <select id="spawnModel">
-            <option value="">default</option>
-            <option value="opus">opus (slowest, smartest)</option>
-            <option value="sonnet">sonnet (balanced)</option>
-            <option value="haiku">haiku (fastest)</option>
-            <option value="max">max (claude max)</option>
-          </select>
+          <input type="text" id="spawnModel" list="modelSuggestions" placeholder="default" autocomplete="off" />
+          <datalist id="modelSuggestions"></datalist>
         </div>
       </div>
       <div class="form-field">
@@ -1502,38 +1645,118 @@ let currentOutputAgent = null;
 let outputPollTimer = null;
 let pendingConfirm = null;
 let draggedAgentName = null;
-let profileState = { available: false, active: null, profiles: [] };
+let profileState = { available: false, active: {}, profiles: [] };
+
+// ─── TOOLS (claude / codex) ────────────────────────────────────────────
+let toolState = { default: 'claude', tools: [] };
+let spawnTool = localStorage.getItem('agentViewer.spawnTool') || 'claude';
+
+async function loadTools(profile) {
+  try {
+    const res = await fetch('/api/tools' + (profile ? '?profile=' + encodeURIComponent(profile) : ''));
+    toolState = await res.json();
+  } catch {
+    toolState = { default: 'claude', tools: [] };
+  }
+  renderToolSelector();
+  renderModelSuggestions();
+}
+
+function toolInfo(id) {
+  return toolState.tools.find(t => t.id === id) || { id, label: id || '', glyph: '', installed: true, modelSuggestions: [] };
+}
+
+function toolGlyphHtml(id) {
+  const t = toolInfo(id);
+  if (!t.glyph) return '';
+  return `<span class="tool-glyph ${escapeHtml(t.id)}" title="${escapeHtml(t.label)}">${t.glyph}</span>`;
+}
+
+function toolChipsHtml(selected, onclickFn) {
+  return toolState.tools.map(t => {
+    const cls = ['tool-chip', t.id, t.id === selected ? 'active' : '', t.installed ? '' : 'disabled'].filter(Boolean).join(' ');
+    const title = t.installed ? t.label : `${t.label} CLI is not installed`;
+    return `<span class="${cls}" onclick="${onclickFn}('${t.id}')" title="${escapeHtml(title)}">${t.glyph} ${escapeHtml(t.label.toUpperCase())}</span>`;
+  }).join('');
+}
+
+function renderToolSelector() {
+  const wrap = document.getElementById('toolSelectorWrap');
+  const chips = document.getElementById('toolChips');
+  if (!wrap || !chips) return;
+  const installed = toolState.tools.filter(t => t.installed);
+  if (!installed.find(t => t.id === spawnTool)) {
+    spawnTool = (installed[0] || toolState.tools[0] || { id: 'claude' }).id;
+  }
+  wrap.style.display = installed.length > 1 ? '' : 'none';
+  chips.innerHTML = toolChipsHtml(spawnTool, 'selectTool');
+}
+
+function selectTool(id) {
+  if (!toolInfo(id).installed) return;
+  spawnTool = id;
+  localStorage.setItem('agentViewer.spawnTool', id);
+  renderToolSelector();
+  renderProfileSelector();
+  renderModelSuggestions();
+  onSpawnProfileChange();
+}
+
+function renderModelSuggestions() {
+  const dl = document.getElementById('modelSuggestions');
+  if (!dl) return;
+  dl.innerHTML = (toolInfo(spawnTool).modelSuggestions || [])
+    .map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+}
+
+// Codex model suggestions come from the selected profile's config.toml
+function onSpawnProfileChange() {
+  const select = document.getElementById('spawnProfile');
+  const profile = select && select.offsetParent !== null ? select.value : '';
+  loadTools(profile || undefined);
+}
 
 async function loadProfiles() {
   try {
     const res = await fetch('/api/ccm/profiles');
     profileState = await res.json();
   } catch {
-    profileState = { available: false, active: null, profiles: [] };
+    profileState = { available: false, active: {}, profiles: [] };
   }
+  if (!profileState.active || typeof profileState.active !== 'object') profileState.active = {};
   renderProfileSelector();
+  renderProfileFilter();
+}
+
+function profileTool(name) {
+  const p = profileState.profiles.find(x => x.name === name);
+  if (p) return p.tool;
+  const a = agents.find(x => x.profile === name);
+  return a ? a.tool : null;
 }
 
 function renderProfileSelector() {
   const wrap = document.getElementById('profileSelectorWrap');
   if (!wrap) return;
-  if (!profileState.available || profileState.profiles.length === 0) {
+  const list = profileState.available ? profileState.profiles.filter(p => p.tool === spawnTool) : [];
+  if (list.length === 0) {
     wrap.style.display = 'none';
     return;
   }
   wrap.style.display = '';
   const select = document.getElementById('spawnProfile');
   select.innerHTML = '';
-  for (const p of profileState.profiles) {
+  for (const p of list) {
     const opt = document.createElement('option');
     opt.value = p.name;
     opt.textContent = p.authenticated ? p.name : `${p.name} (unauthenticated)`;
     if (!p.authenticated) opt.disabled = true;
     select.appendChild(opt);
   }
-  if (profileState.active) {
-    const match = [...select.options].find(o => o.value === profileState.active && !o.disabled);
-    if (match) select.value = profileState.active;
+  const active = profileState.active[spawnTool];
+  if (active) {
+    const match = [...select.options].find(o => o.value === active && !o.disabled);
+    if (match) select.value = active;
   }
 }
 
@@ -1572,14 +1795,14 @@ function renderProfileFilter() {
   bar.innerHTML = '';
   bar.appendChild(makeFilterChip('ALL', '#888'));
   for (const name of profileList) {
-    bar.appendChild(makeFilterChip(name, profileColor(name)));
+    bar.appendChild(makeFilterChip(name, profileColor(name), toolInfo(profileTool(name)).glyph));
   }
 }
 
-function makeFilterChip(label, color) {
+function makeFilterChip(label, color, glyph) {
   const span = document.createElement('span');
   span.className = 'chip';
-  span.textContent = label;
+  span.textContent = glyph ? `${glyph} ${label}` : label;
   const active = activeProfileFilter === label;
   span.style.background = active ? color : 'transparent';
   span.style.color = active ? '#000' : color;
@@ -1716,6 +1939,9 @@ function renderCard(agent) {
   if (agent.model) {
     metaLines += `<div class="meta">MODEL: <span style="color:var(--amber)">${escapeHtml(agent.model.toUpperCase())}</span></div>`;
   }
+  if (agent.sessionId) {
+    metaLines += `<div class="meta">SESSION: <span title="${escapeHtml(agent.sessionId)}">${escapeHtml(agent.sessionId.slice(0, 8))}</span></div>`;
+  }
   metaLines += `<div class="meta">UPTIME: <span>${uptime}</span></div>`;
 
   if (agent.state === 'idle') {
@@ -1773,7 +1999,7 @@ function renderCard(agent) {
   } else {
     actions = `
       <div class="card-actions">
-        <button class="btn-resume" onclick="resumeAgent('${agent.name}')">RESUME</button>
+        <button class="btn-resume" onclick="resumeAgent('${agent.name}')" title="${agent.sessionId ? 'Resume session ' + escapeHtml(agent.sessionId) : 'Resume the most recent session in this project'}">RESUME</button>
         <button class="btn-send" onclick="sendPrompt('${agent.name}')">RE-SPAWN</button>
         <button onclick="openOutputViewer('${agent.name}')">VIEW OUTPUT</button>
         <button class="btn-clear" onclick="confirmCleanup('${agent.name}')">CLEAR</button>
@@ -1803,7 +2029,7 @@ function renderCard(agent) {
          ondragend="onDragEnd(event)"
          ${dropHandlers}>
       <div class="card-titlebar">
-        <span>${escapeHtml(agent.label)}</span>
+        <span>${toolGlyphHtml(agent.tool)}${escapeHtml(agent.label)}</span>
         <span style="display:flex;gap:6px;align-items:center">
           ${profileBadge}
           ${promptType ? `<span class="prompt-badge" onclick="openOutputViewer('${agent.name}')" title="Click to view & respond">${promptTypeLabel(promptType)}</span>` : ''}
@@ -1826,10 +2052,14 @@ function renderCard(agent) {
 async function spawnAgent() {
   const projectPath = document.getElementById('spawnProject').value.trim();
   const prompt = document.getElementById('spawnPrompt').value.trim();
-  const model = document.getElementById('spawnModel').value;
+  const model = document.getElementById('spawnModel').value.trim();
 
   if (!projectPath || !prompt) {
     alert('Project path and prompt are required');
+    return;
+  }
+  if (model && !/^[A-Za-z0-9._:-]+$/.test(model)) {
+    alert('Model name may only contain letters, digits, . _ : -');
     return;
   }
 
@@ -1840,8 +2070,11 @@ async function spawnAgent() {
       body: JSON.stringify({
         projectPath,
         prompt,
+        tool: spawnTool,
         model: model || undefined,
-        profile: document.getElementById('spawnProfile')?.value || null,
+        profile: document.getElementById('profileSelectorWrap').style.display === 'none'
+          ? null
+          : (document.getElementById('spawnProfile')?.value || null),
       }),
     });
     const data = await res.json();
@@ -2278,7 +2511,7 @@ function openSpawnModal() {
   document.getElementById('spawnProject').value = '';
   document.getElementById('spawnPrompt').value = '';
   document.getElementById('spawnModal').classList.add('active');
-  loadProfiles();
+  loadTools().then(() => loadProfiles()).then(() => onSpawnProfileChange());
   loadRecentProjects().then(() => {
     document.getElementById('spawnProject').focus();
   });
@@ -2288,6 +2521,147 @@ function closeSpawnModal() {
   document.getElementById('spawnModal').classList.remove('active');
   closeProjectDropdown();
   document.getElementById('folderPicker').classList.remove('active');
+}
+
+// ─── SESSION HISTORY ───────────────────────────────────────────────────
+let historyState = { tool: null, sessions: [], filtered: [], loading: false };
+
+function openHistoryModal() {
+  document.getElementById('historyModal').classList.add('active');
+  document.getElementById('historyFilter').value = '';
+  Promise.all([loadTools(), loadProfiles()]).then(() => {
+    if (!historyState.tool || !toolInfo(historyState.tool).installed) historyState.tool = spawnTool;
+    renderHistoryToolChips();
+    renderHistoryProfiles();
+    loadHistory();
+  });
+}
+
+function closeHistoryModal() {
+  document.getElementById('historyModal').classList.remove('active');
+}
+
+function selectHistoryTool(id) {
+  if (!toolInfo(id).installed) return;
+  historyState.tool = id;
+  renderHistoryToolChips();
+  renderHistoryProfiles();
+  loadHistory();
+}
+
+function renderHistoryToolChips() {
+  document.getElementById('historyToolChips').innerHTML = toolChipsHtml(historyState.tool, 'selectHistoryTool');
+}
+
+function renderHistoryProfiles() {
+  const select = document.getElementById('historyProfile');
+  const list = profileState.available ? profileState.profiles.filter(p => p.tool === historyState.tool) : [];
+  select.innerHTML = '';
+  if (list.length === 0) {
+    select.style.display = 'none';
+    return;
+  }
+  select.style.display = '';
+  const all = document.createElement('option');
+  all.value = '';
+  all.textContent = 'ALL PROFILES';
+  select.appendChild(all);
+  for (const p of list) {
+    const opt = document.createElement('option');
+    opt.value = p.name;
+    opt.textContent = p.name;
+    select.appendChild(opt);
+  }
+  const active = profileState.active[historyState.tool];
+  if (active && list.find(p => p.name === active)) select.value = active;
+}
+
+async function loadHistory() {
+  const select = document.getElementById('historyProfile');
+  const profile = select.style.display === 'none' ? '' : select.value;
+  historyState.loading = true;
+  renderHistory();
+  try {
+    const qs = new URLSearchParams({ tool: historyState.tool });
+    if (profile) qs.set('profile', profile);
+    const res = await fetch('/api/history?' + qs.toString());
+    const data = await res.json();
+    historyState.sessions = data.sessions || [];
+    if (data.error) alert('History error: ' + data.error);
+  } catch (e) {
+    historyState.sessions = [];
+    console.error('History error:', e);
+  }
+  historyState.loading = false;
+  renderHistory();
+}
+
+function renderHistory() {
+  const el = document.getElementById('historyList');
+  if (historyState.loading) {
+    el.innerHTML = '<div class="history-empty">LOADING...</div>';
+    return;
+  }
+  const q = document.getElementById('historyFilter').value.trim().toLowerCase();
+  const filtered = q
+    ? historyState.sessions.filter(s =>
+        (s.title || '').toLowerCase().includes(q) ||
+        (s.lastPrompt || '').toLowerCase().includes(q) ||
+        (s.projectPath || '').toLowerCase().includes(q))
+    : historyState.sessions;
+  historyState.filtered = filtered;
+  if (filtered.length === 0) {
+    el.innerHTML = `<div class="history-empty">${q ? 'NO MATCHING SESSIONS' : 'NO SESSIONS'}</div>`;
+    return;
+  }
+  el.innerHTML = filtered.map((s, i) => historyRowHtml(s, i)).join('');
+}
+
+function historyRowHtml(s, idx) {
+  const project = s.projectPath ? s.projectPath.split('/').filter(Boolean).pop() : '--';
+  const when = s.lastAt ? formatDuration(Date.now() - s.lastAt) + ' AGO' : '--';
+  const prompts = `${s.prompts} PROMPT${s.prompts === 1 ? '' : 'S'}`;
+  const canResume = s.resumable && !!s.projectPath;
+  const badge = s.profile
+    ? `<span class="profile-badge" style="background:${profileColor(s.profile)}">${escapeHtml(s.profile)}</span>`
+    : '';
+  const why = !s.resumable ? ' · TRANSCRIPT MISSING' : (!s.projectPath ? ' · NO PROJECT PATH' : '');
+  return `
+    <div class="history-row${canResume ? '' : ' unresumable'}">
+      <div class="history-main">
+        <div class="history-title" title="${escapeHtml(s.lastPrompt || '')}">${toolGlyphHtml(s.tool)}${escapeHtml(s.title || '(untitled)')}</div>
+        <div class="history-meta" title="${escapeHtml(s.projectPath || '')}">${escapeHtml(project)} · ${prompts} · ${when}${why}</div>
+      </div>
+      ${badge}
+      <button onclick="resumeFromHistory(${idx})" ${canResume ? '' : 'disabled'} title="${escapeHtml(s.sessionId)}">RESUME</button>
+    </div>`;
+}
+
+async function resumeFromHistory(idx) {
+  const s = historyState.filtered[idx];
+  if (!s) return;
+  try {
+    const res = await fetch('/api/history/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tool: s.tool,
+        profile: s.profile || null,
+        sessionId: s.sessionId,
+        projectPath: s.projectPath,
+        title: s.title,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) {
+      alert('Resume failed: ' + (data.error || res.statusText));
+      return;
+    }
+    closeHistoryModal();
+    fetchAgents();
+  } catch (e) {
+    alert('Resume failed: ' + e.message);
+  }
 }
 
 // ─── FOLDER PICKER ─────────────────────────────────────────────────────
@@ -2476,18 +2850,21 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
     if (document.getElementById('spawnModal').classList.contains('active')) {
       closeSpawnModal();
+    } else if (document.getElementById('historyModal').classList.contains('active')) {
+      closeHistoryModal();
     } else if (document.getElementById('confirmOverlay').classList.contains('active')) {
       closeConfirm();
     }
   }
 
-  // 'n' to open spawn modal (when not typing in an input)
+  // 'n' opens the spawn modal, 'h' the history modal (when not typing in an input)
   const tag = document.activeElement.tagName;
-  if (event.key === 'n' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+  if ((event.key === 'n' || event.key === 'h') && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
     const anyOverlay = document.querySelector('.modal-overlay.active, .output-overlay.active, .confirm-overlay.active');
     if (!anyOverlay) {
       event.preventDefault();
-      openSpawnModal();
+      if (event.key === 'n') openSpawnModal();
+      else openHistoryModal();
     }
   }
 });
@@ -2694,7 +3071,7 @@ function initMobileLayout() {
 window.addEventListener('resize', initMobileLayout);
 
 // ─── INIT ──────────────────────────────────────────────────────────────
-loadProfiles();
+loadTools().then(() => loadProfiles());
 fetchAgents();
 connectSSE();
 initMobileLayout();
